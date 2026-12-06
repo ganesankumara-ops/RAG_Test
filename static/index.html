@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local RAG</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #172033; background: #f4f6fb; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; }
+    main { max-width: 860px; margin: 0 auto; padding: 40px 20px; }
+    h1 { margin-bottom: 6px; font-size: 2rem; }
+    .subtle, .hint { color: #627087; }
+    .panel { margin-top: 22px; padding: 22px; background: white; border: 1px solid #e1e6ef; border-radius: 12px; box-shadow: 0 4px 18px #1720330a; }
+    h2 { margin: 0 0 14px; font-size: 1.15rem; }
+    form, .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    input[type="file"], input[type="text"] { min-width: 0; flex: 1; padding: 11px; border: 1px solid #ccd4e1; border-radius: 7px; }
+    button { border: 0; border-radius: 7px; background: #3455d1; color: white; padding: 11px 16px; font: inherit; cursor: pointer; }
+    button:hover { background: #2744b4; }
+    button:disabled { opacity: .6; cursor: wait; }
+    #ask-form { align-items: stretch; }
+    #question { min-height: 46px; }
+    #url-form { margin-top: 16px; }
+    .doc { display: flex; justify-content: space-between; gap: 12px; padding: 11px 0; border-top: 1px solid #edf0f5; }
+    .doc button { padding: 6px 10px; background: #eef1f7; color: #28354b; }
+    #answer { white-space: pre-wrap; line-height: 1.6; }
+    #status { min-height: 1.5em; margin-top: 12px; color: #a12b2b; }
+    .sources { color: #627087; font-size: .9rem; }
+    @media (max-width: 560px) { main { padding: 24px 14px; } .panel { padding: 16px; } }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Local RAG</h1>
+    <div class="subtle">Ask questions about your documents. Files and search stay on this computer.</div>
+
+    <section class="panel">
+      <h2>1. Add documents</h2>
+      <form id="upload-form">
+        <input id="files" type="file" accept=".txt,.md,.pdf,.docx" multiple required>
+        <button type="submit">Upload</button>
+      </form>
+      <p class="hint">TXT, Markdown, PDF, or DOCX; up to 10 MB per file.</p>
+      <form id="url-form">
+        <input id="page-url" type="url" maxlength="2048" placeholder="https://example.com/article" aria-label="Public web page URL" required>
+        <button type="submit">Add web page</button>
+      </form>
+      <p class="hint">Or enter a public web page URL. HTML up to 2 MB is indexed locally; JavaScript-only pages are not rendered.</p>
+      <div id="documents"></div>
+    </section>
+
+    <section class="panel">
+      <h2>2. Ask a question</h2>
+      <form id="ask-form">
+        <input id="question" type="text" maxlength="2000" placeholder="What are the main points in my documents?" required>
+        <button type="submit">Ask</button>
+      </form>
+      <p class="hint">Your matching document excerpts are sent to the AI service configured in <code>api_key.env</code>.</p>
+      <div id="status" role="status"></div>
+      <div id="answer"></div>
+      <div class="sources" id="sources"></div>
+    </section>
+  </main>
+  <script>
+    const statusBox = document.querySelector("#status");
+    const escapeHtml = (value) => value.replace(/[&<>"']/g, (char) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[char]);
+
+    async function request(url, options = {}) {
+      const response = await fetch(url, options);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Request failed.");
+      return data;
+    }
+
+    async function refreshDocuments() {
+      const documents = await request("/api/documents");
+      document.querySelector("#documents").innerHTML = documents.length
+        ? documents.map((doc) => `<div class="doc"><span>${escapeHtml(doc.name)} <span class="hint">(${doc.chunk_count} chunks)</span></span><button data-delete="${doc.id}" aria-label="Remove ${escapeHtml(doc.name)}">Remove</button></div>`).join("")
+        : '<p class="hint">No documents uploaded yet.</p>';
+    }
+
+    document.querySelector("#upload-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      statusBox.textContent = "";
+      const button = event.currentTarget.querySelector("button");
+      button.disabled = true;
+      try {
+        const body = new FormData();
+        for (const file of document.querySelector("#files").files) body.append("files", file);
+        const result = await request("/api/documents", { method: "POST", body });
+        statusBox.textContent = `Added ${result.documents.length} document(s).`;
+        event.currentTarget.reset();
+        await refreshDocuments();
+      } catch (error) {
+        statusBox.textContent = error.message;
+      } finally {
+        button.disabled = false;
+      }
+    });
+
+    document.querySelector("#url-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      statusBox.textContent = "";
+      const button = event.currentTarget.querySelector("button");
+      button.disabled = true;
+      try {
+        const result = await request("/api/webpages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: document.querySelector("#page-url").value })
+        });
+        statusBox.textContent = `Added ${result.document.name}.`;
+        event.currentTarget.reset();
+        await refreshDocuments();
+      } catch (error) {
+        statusBox.textContent = error.message;
+      } finally {
+        button.disabled = false;
+      }
+    });
+
+    document.querySelector("#documents").addEventListener("click", async (event) => {
+      const button = event.target.closest("[data-delete]");
+      if (!button) return;
+      try {
+        await request(`/api/documents/${button.dataset.delete}`, { method: "DELETE" });
+        await refreshDocuments();
+      } catch (error) {
+        statusBox.textContent = error.message;
+      }
+    });
+
+    document.querySelector("#ask-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      statusBox.textContent = "Thinking…";
+      document.querySelector("#answer").textContent = "";
+      document.querySelector("#sources").textContent = "";
+      const button = event.currentTarget.querySelector("button");
+      button.disabled = true;
+      try {
+        const result = await request("/api/ask", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question: document.querySelector("#question").value })
+        });
+        statusBox.textContent = "";
+        document.querySelector("#answer").textContent = result.answer;
+        document.querySelector("#sources").textContent = `Sources: ${result.sources.join(", ")}`;
+      } catch (error) {
+        statusBox.textContent = error.message;
+      } finally {
+        button.disabled = false;
+      }
+    });
+
+    refreshDocuments().catch((error) => { statusBox.textContent = error.message; });
+  </script>
+</body>
+</html>
